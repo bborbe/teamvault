@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from huey import SqliteHuey
@@ -64,6 +65,9 @@ LOGOUT_URL = 'accounts.logout'
 LOGGING = configure_logging(CONFIG)
 
 MIDDLEWARE = [
+    # First, so the slow-request watchdog measures the whole request including
+    # authentication — the stall is known to fall inside the LDAP auth path.
+    'teamvault.middleware.slow_request_watchdog_middleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -82,6 +86,10 @@ ROOT_URLCONF = 'teamvault.urls'
 SECRET_KEY = configure_django_secret_key(CONFIG)
 
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+
+_csrf_origins = os.environ.get('CSRF_TRUSTED_ORIGINS', '')
+if _csrf_origins:
+    CSRF_TRUSTED_ORIGINS = [o.strip() for o in _csrf_origins.split(',') if o.strip()]
 
 SESSION_ENGINE = 'django.contrib.sessions.backends.signed_cookies'
 SESSION_COOKIE_AGE, SESSION_EXPIRE_AT_BROWSER_CLOSE, SESSION_COOKIE_SECURE = configure_session(CONFIG)
