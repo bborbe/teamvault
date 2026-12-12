@@ -11,8 +11,11 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.contrib.postgres.search import SearchVector, SearchVectorField
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.validators import MaxLengthValidator
 from django.db import models
 from django.db.models import BooleanField, Case, Max, Q, QuerySet, Value, When
+from django.db.models.expressions import Combinable
+from django.db.models.functions import Left
 from django.db.models.signals import post_save
 from django.dispatch import receiver
 from django.http import Http404
@@ -29,6 +32,19 @@ from ..audit.auditlog import log
 from ..audit.models import AuditLogCategoryChoices, LogEntry
 
 User = get_user_model()
+
+DESCRIPTION_MAX_LENGTH = 50_000
+
+
+def search_vector() -> Combinable:
+    # PostgreSQL rejects a tsvector above 1 MB and fails the whole statement, so the only
+    # unbounded field is cut here as well. Rows written past validation must not break indexing.
+    return (
+        SearchVector('name', weight='A')
+        + SearchVector(Left('description', DESCRIPTION_MAX_LENGTH), weight='B')
+        + SearchVector('username', weight='C')
+        + SearchVector('filename', weight='D')
+    )
 
 
 class AccessPermissionTypes(models.IntegerChoices):
@@ -124,7 +140,7 @@ class HashIDModel(models.Model):
         return super().save(*args, **kwargs)
 
 
-class Secret(HashIDModel):  # noqa: PLR0904
+class Secret(HashIDModel):
     HASHID_NAMESPACE = 'Secret'
 
     if t.TYPE_CHECKING:
@@ -158,6 +174,7 @@ class Secret(HashIDModel):  # noqa: PLR0904
         blank=True,
         null=True,
         help_text=_('Further information on the secret.'),
+        validators=[MaxLengthValidator(DESCRIPTION_MAX_LENGTH)],
     )
     filename = models.CharField(  # noqa: DJ001
         blank=True,
@@ -297,18 +314,6 @@ class Secret(HashIDModel):  # noqa: PLR0904
                 plaintext_data = {'password': plaintext_data}
 
         return plaintext_data
-
-    def get_otp(self, request):
-        # only log the OTP access *once*
-        audited_session_key = f'otp-audited-{self.hashid}-{self.current_revision_id}'
-        if request.session.get(audited_session_key):
-            data = self.current_revision.peek_data(request.user)
-        else:
-            data = self.get_data(request.user)
-            request.session[audited_session_key] = True
-        params = get_otp_params_from_payload(data)
-        totp = TOTP(params.otp_key, digits=params.digits, digest=otp_digest(params.algorithm))
-        return totp.now()
 
     @classmethod
     def get_all_readable_by_user(cls, user):
@@ -612,6 +617,18 @@ class SecretRevision(HashIDModel):
                 return {'password': s}
         return s
 
+    def get_otp(self, request):
+        # only log the OTP access *once*
+        audited_session_key = f'otp-audited-{self.secret.hashid}-{self.id}'
+        if request.session.get(audited_session_key):
+            data = self.peek_data(request.user)
+        else:
+            data = self.secret.get_data(request.user) if self.is_current_revision else self.get_data(request.user)
+            request.session[audited_session_key] = True
+        params = get_otp_params_from_payload(data)
+        totp = TOTP(params.otp_key, digits=params.digits, digest=otp_digest(params.algorithm))
+        return totp.now()
+
     @property
     def is_current_revision(self):
         return self.secret.current_revision == self
@@ -835,14 +852,7 @@ class SharedSecretData(models.Model):
 
 @receiver(post_save, sender=Secret)
 def update_search_index(sender, **kwargs):  # noqa: ARG001
-    Secret.objects.filter(id=kwargs['instance'].id).update(
-        search_index=(
-            SearchVector('name', weight='A')
-            + SearchVector('description', weight='B')
-            + SearchVector('username', weight='C')
-            + SearchVector('filename', weight='D')
-        ),
-    )
+    Secret.objects.filter(id=kwargs['instance'].id).update(search_index=search_vector())
 
 
 @dataclass(frozen=True, slots=True)

@@ -12,6 +12,7 @@ from django.db.models import FETCH_PEERS
 from django.http import Http404, HttpResponse, HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.template.defaultfilters import pluralize
+from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _
@@ -52,6 +53,7 @@ CONTENT_TYPE_NAMES = {
     'file': _CONTENT_TYPES[ContentType.FILE],
     'password': _CONTENT_TYPES[ContentType.PASSWORD],
 }
+SEARCH_THRESHOLD = 3
 
 
 class Dashboard(TemplateView):
@@ -398,6 +400,32 @@ class SecretList(PageSizeMixin, ListView, FilterMixin):
 
 secret_list = login_required(SecretList.as_view())
 
+MEMBER_PREVIEW_SIZE = 5
+
+SHARE_INFO_TEMPLATES = {
+    'group': 'secrets/share_content/_group_info.html',
+    'user': 'secrets/share_content/_user_info.html',
+}
+
+
+def _share_info_context(kind, value):
+    if not value:
+        return None
+    if kind == 'group':
+        if not (value.isascii() and value.isdigit()):
+            return None
+        group = get_object_or_404(Group, pk=value)
+        member_count = group.user_set.count()
+        return {
+            'group': group,
+            'member_count': member_count,
+            'preview_members': group.user_set.select_related('profile').order_by('username')[:MEMBER_PREVIEW_SIZE],
+            'remaining_member_count': max(member_count - MEMBER_PREVIEW_SIZE, 0),
+        }
+    if kind == 'user':
+        return {'user': get_object_or_404(User, username=value)}
+    return None
+
 
 class SecretShareList(CreateView):
     form_class = SecretShareForm
@@ -437,6 +465,15 @@ class SecretShareList(CreateView):
                 'users': self.user_shares,
             },
         }
+
+        # refill share-info when form has errors
+        form = self.get_form()
+        if form.is_bound:
+            kind = 'user' if form.data.get('user') else 'group' if form.data.get('group') else ''
+            info_context = _share_info_context(kind, form.data.get(kind, ''))
+            if info_context:
+                context['share_info'] = render_to_string(SHARE_INFO_TEMPLATES[kind], info_context, request=self.request)
+
         return super().get_context_data(**context)
 
     def form_valid(self, form):
@@ -505,6 +542,19 @@ secret_share_list = login_required(SecretShareList.as_view())
 
 
 @login_required
+@require_http_methods(['GET'])
+def get_share_info(request, hashid):
+    secret = get_object_or_404(Secret, hashid=hashid)
+    secret.check_share_access(request.user)
+
+    kind = request.GET.get('kind', '')
+    info_context = _share_info_context(kind, request.GET.get('value', ''))
+    if info_context is None:
+        return HttpResponse('', status=400)
+    return render(request, SHARE_INFO_TEMPLATES[kind], info_context)
+
+
+@login_required
 @require_http_methods(['DELETE'])
 def secret_share_delete(request, hashid, share_id):
     share_data = get_object_or_404(SharedSecretData, secret__hashid=hashid, id=share_id)
@@ -548,14 +598,9 @@ def secret_share_delete(request, hashid, share_id):
     return response
 
 
-@login_required
-@require_http_methods(['GET'])
-def secret_search(request):
-    search_term = request.GET['q']
-    search_limit = request.GET.get('limit', 15)
-    search_results = []
-    raw_results = Secret.get_search_results(request.user, search_term)
-    filtered_secrets = list(raw_results[:search_limit])
+def _search_results(*, user, term, limit):
+    raw_results = Secret.get_search_results(user, term)
+    filtered_secrets = list(raw_results[:limit])
     unreadable_secrets = filtered_secrets.copy()
     sorted_secrets = []
 
@@ -563,7 +608,7 @@ def secret_search(request):
     for secret in filtered_secrets:
         metadata = ''
         icon = 'lock-open'
-        if secret.is_readable(request.user):
+        if secret.is_readable(user):
             if secret.content_type == ContentType.PASSWORD:
                 icon = 'user'
                 metadata = secret.username
@@ -580,16 +625,32 @@ def secret_search(request):
     for secret in unreadable_secrets:
         sorted_secrets.append((secret, 'lock', ''))
 
-    for secret, icon, metadata in sorted_secrets:
-        search_results.append({
+    results = [
+        {
             'icon': icon,
             'meta': metadata,
             'name': secret.name,
             'locked': icon == 'lock',
             'hashid': secret.hashid,
             'url': reverse('secrets.secret-detail', kwargs={'hashid': secret.hashid}),
-        })
-    return JsonResponse({'count': raw_results.count(), 'results': search_results})
+        }
+        for secret, icon, metadata in sorted_secrets
+    ]
+    return raw_results.count(), results
+
+
+@login_required
+@require_http_methods(['GET'])
+def secret_search(request):
+    term = request.GET.get('search', '').strip()
+    if request.headers.get('HX-Request') == 'true':
+        context = {'term': term}
+        if len(term) >= SEARCH_THRESHOLD:
+            context['count'], context['results'] = _search_results(user=request.user, term=term, limit=15)
+        return render(request, 'secrets/secret_search.html#results', context)
+
+    count, results = _search_results(user=request.user, term=term, limit=request.GET.get('limit', 15))
+    return JsonResponse({'count': count, 'results': results})
 
 
 class SecretRevisionHistoryView(TemplateView):
@@ -700,6 +761,7 @@ class SecretRevisionDetailView(TemplateView):
             'meta': self.revision_for_display.secret,
             'restore_allowed': self.secret.permission_checker(self.request.user).is_editable(),
             'restore_event': self.restore_event,
+            'secret_url': reverse('api.secret-revision_data', kwargs={'hashid': self.revision.hashid}),
         })
         return context
 
