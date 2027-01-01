@@ -75,10 +75,6 @@ def otp_payload_fields(otp_key_data: str) -> dict:
         return {}
     is_valid_otp_secret(secret)
 
-    # Validate only a key that is actually being set: pyotp rejects an empty
-    # secret, and validating one here would break every password-only write.
-    is_valid_otp_secret(secret)
-
     fields = {'otp_key': secret}
     if params.get('digits'):
         fields['digits'] = params['digits']
