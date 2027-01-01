@@ -1,3 +1,33 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+Please choose versions by [Semantic Versioning](http://semver.org/).
+
+* MAJOR version when you make incompatible API changes,
+* MINOR version when you add functionality in a backwards-compatible manner, and
+* PATCH version when you make backwards-compatible bug fixes.
+
+## Unreleased
+
+- chore: restate the do-not-merge contract in the gate workflow
+
+## v0.16.1
+
+- fix(settings): read `CSRF_TRUSTED_ORIGINS` from the environment again, so
+  login POSTs behind the reverse proxy are accepted. The fork-only fix lived
+  only on the `-fix` hotfix branches, so a release cut from `main` dropped it.
+
+## v0.16.0
+
+- feat(watchdog): dump Python thread stacks to the log when a request exceeds
+  `TEAMVAULT_SLOW_REQUEST_SECONDS` (default 5 s), so a blocking request is
+  captured while it is happening instead of inferred afterwards.
+
+## v0.14.0
+
+- feat(tests): add Playwright e2e smoke tests against a deployed instance
+
 # Current releases
 
 You can find the current release notes per version in https://github.com/seibert-media/teamvault/releases
